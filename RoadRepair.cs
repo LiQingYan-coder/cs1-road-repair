@@ -60,7 +60,7 @@ namespace RoadRepair
 
     public class Mod : IUserMod
     {
-        public string Name => "Road Repair 灾后自动修路 0.1.0";
+        public string Name => "Road Repair 灾后自动修路 0.1.1";
         public string Description => "灾难弄坏的路，由灾难救援单位派车去修：车开到现场停一会儿，修好后扣修路费、回站。";
         static Settings s => Settings.I;
 
@@ -197,13 +197,19 @@ namespace RoadRepair
                     case 0:
                         if (frame - j.Seen < (uint)s.DelayFrames) break;
                         if (s.UseVehicle && busy < (int)s.MaxJobs && j.Tries < 3 && Dispatch(j, frame)) { busy++; break; }
-                        if (s.Fallback && frame - j.Seen >= (uint)s.FallbackFrames) { if (Repair(j.Seg, "附近没有可派的救援车，超时直接修")) { ByFallback++; Finish(j, false); } }
+                        if (s.Fallback && (j.Tries >= 3 || frame - j.Seen >= (uint)s.FallbackFrames)) { if (Repair(j.Seg, j.Tries >= 3 ? "救援车到不了，直接修" : "附近没有可派的救援车，超时直接修")) { ByFallback++; Finish(j, false); } }
                         break;
                     case 1:
                         {
                             ushort v = j.Vehicle;
                             bool alive = v != 0 && (vs[v].m_flags & (Vehicle.Flags.Created | Vehicle.Flags.Deleted)) == Vehicle.Flags.Created && vs[v].m_sourceBuilding == j.Depot && vs[v].Info != null && vs[v].Info.m_vehicleAI is DisasterResponseVehicleAI;
-                            if (!alive) { Lost++; Log($"派去修「{SegName(j.Seg)}」的车不见了（寻路失败或被收回），重新排队"); j.State = 0; j.Vehicle = 0; j.Seen = frame - (uint)s.DelayFrames; break; }
+                            if (!alive)
+                            {   // 0.1.1：原来每次都把计时清零、不计失败次数 → 每 16 帧派一辆新车，实测 1 局派了几百辆（12-20 日志）
+                                Lost++; j.Tries++; j.State = 0; j.Vehicle = 0;
+                                if (j.Tries <= 3 || Lost % 20 == 1) Log($"派去修「{SegName(j.Seg)}」的车不见了（寻路失败或被收回），第 {j.Tries} 次");
+                                if (j.Tries >= 3 && s.Fallback) { if (Repair(j.Seg, "救援车 3 次都到不了，直接修")) { ByFallback++; Finish(j, false); } }
+                                break;
+                            }
                             Vector3 p = vs[v].GetLastFramePosition();
                             if (DistToSeg(j.Seg, p) < 60f)
                             {
@@ -377,10 +383,12 @@ namespace RoadRepair
             armed = false;
             try
             {
-                string dir = DataLocation.localApplicationData, f = Path.Combine(dir, "KiroExperiment.txt"), fd = f + ".done";
-                string use = File.Exists(f) ? f : (File.Exists(fd) && (DateTime.Now - File.GetLastWriteTime(fd)).TotalMinutes < 30 ? fd : null);
-                if (use == null) return;
-                foreach (var ln in File.ReadAllLines(use)) if (ln.StartsWith("collapse_roads=")) int.TryParse(ln.Substring(15).Trim(), out toCollapse);
+                string dir = DataLocation.localApplicationData, f = Path.Combine(dir, "KiroExperiment.txt");
+                if (!File.Exists(f)) return;
+                var lines = File.ReadAllLines(f); long exp = 0;
+                foreach (var ln in lines) if (ln.StartsWith("expires=")) long.TryParse(ln.Substring(8).Trim(), out exp);
+                if (DateTime.UtcNow.Ticks > exp) return;   // 0.1.1：只认实验脚本刚写的文件（带过期时间），不读 .done
+                foreach (var ln in lines) if (ln.StartsWith("collapse_roads=")) int.TryParse(ln.Substring(15).Trim(), out toCollapse);
                 if (toCollapse > 0) { armed = true; at = Time.realtimeSinceStartup + 20f; Debug.Log($"[RoadRepair] 实验：20 秒后弄坏 {toCollapse} 段路"); }
             }
             catch { }
