@@ -1,4 +1,4 @@
-// Road Repair 灾后自动修路 —— 城市天际线1 mod（为本机 1.21.2-f5 写，2026-12-20）
+﻿// Road Repair 灾后自动修路 —— 城市天际线1 mod（为本机 1.21.2-f5 写，2026-12-20）
 //
 // 用户要求（2026-12-20 11:2x）：灾难把路弄坏后不想一条条手动点，让灾难救援单位的车自动去修；
 // 修的时候「停一会，和救人一样」；照原版扣修路的钱。
@@ -11,6 +11,15 @@
 // 派车：从最近的灾难救援单位（DisasterResponseBuildingAI）派一辆它自己的车（VehicleManager.CreateVehicle + SetSource），
 //   目标设成坏路旁边最近的一栋楼（DisasterResponseVehicleAI.SetTarget 只接受楼），车开到坏路 60 米内就停下（Harmony 前缀
 //   截住它的逐帧 SimulationStep），开警灯，停够「施工时长」后修好路、扣钱、让车回站。附近没有救援单位或派车失败，超时后直接修。
+//
+// 0.2.0（用户 2026-12-27：「灾难救援的直升机也要能去修受损的铁路」）：
+//   铁路（TrainTrackBaseAI，含单轨 MonorailTrackAI；高架/地面地铁 MetroTrackBaseAI）的 CollapseSegment（_ALL.cs 341995）只打 Collapsed(8)
+//   + StructureDamaged|FatalProblem、刷渲染，不碰分区块 → 修法同一个 Repair（逆操作）。
+//   铁轨边上车一般开不过去，所以铁路派**直升机**：灾难救援单位（DisasterResponseBuildingAI.m_helicopterCount）或灾难直升机场
+//   （HelicopterDepotAI 且 service = Disaster）派一架 DisasterResponseCopterAI。先 SetTarget(轨道旁最近的楼) 让原版寻路、起飞出库；
+//   出库后前缀 DisasterResponseCopterAI.SimulationStep(6 参数，434386 起)整段接管：升到巡航高度直飞轨道中点上空，
+//   降到悬停高度，悬停「施工时长」后修好、扣钱，SetTarget(0) 交还原版回站。不交还就不会走原版那句「目标楼没塌就 SetTarget(0)」。
+//   旋翼转速 = m_swayVelocity.y（原版 HelicopterAI 0→10），接管时保持 10。
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -60,8 +69,8 @@ namespace RoadRepair
 
     public class Mod : IUserMod
     {
-        public string Name => "Road Repair 灾后自动修路 0.1.1";
-        public string Description => "灾难弄坏的路，由灾难救援单位派车去修：车开到现场停一会儿，修好后扣修路费、回站。";
+        public string Name => "Road Repair 灾后自动修路 0.2.0";
+        public string Description => "灾难弄坏的路，由灾难救援单位派车去修：车开到现场停一会儿，修好后扣修路费、回站。弄坏的铁路派救援直升机飞过去悬停抢修。";
         static Settings s => Settings.I;
 
         public void OnEnabled() { Settings.Load(); HarmonyHelper.DoOnHarmonyReady(Patcher.Apply); }
@@ -81,6 +90,13 @@ namespace RoadRepair
             UIx.Check(g, "没有救援单位或派车失败时，超时后直接修（不然就一直等车）", s.Fallback, b => { s.Fallback = b; Settings.Save(); });
             UIx.Slider(g, "直接修的超时（模拟帧；默认 6000≈100 秒常速）", 600f, 30000f, 300f, s.FallbackFrames, v => { s.FallbackFrames = v; Settings.Save(); });
             UIx.Check(g, "也修人行道和步行桥（不只汽车路）", s.Pedestrian, b => { s.Pedestrian = b; Settings.Save(); });
+            var r = helper.AddGroup("铁路（0.2.0：派灾难救援直升机）");
+            UIx.Check(r, "也修铁路（默认开：火车轨道、单轨、地面/高架地铁轨道）", s.Rail, b => { s.Rail = b; Settings.Save(); });
+            UIx.Check(r, "铁路派直升机去修（默认开；关掉 = 不派，超时后直接修）", s.RailHeli, b => { s.RailHeli = b; Settings.Save(); });
+            UIx.Slider(r, "直升机巡航高度 米（默认 60：离地面/轨道的高度，取高的那个）", 20f, 200f, 5f, s.HeliCruise, v => { s.HeliCruise = v; Settings.Save(); });
+            UIx.Slider(r, "抢修时悬停高度 米（默认 12：轨道上方）", 4f, 60f, 1f, s.HeliHover, v => { s.HeliHover = v; Settings.Save(); });
+            UIx.Slider(r, "直升机飞行速度 米/秒（默认 30 ≈ 108 km/h；常速下）", 5f, 80f, 1f, s.HeliSpeed, v => { s.HeliSpeed = v; Settings.Save(); });
+            UIx.Slider(r, "直升机最远派出距离 米（默认 6000）", 500f, 15000f, 250f, s.HeliMaxDistance, v => { s.HeliMaxDistance = v; Settings.Save(); });
             var o = helper.AddGroup("其他");
             o.AddButton("恢复默认数值", () => { Settings.I = new Settings(); Settings.Save(); Debug.Log("[RoadRepair] 已恢复默认值，重开设置页可看到新数值"); });
             o.AddButton("把当前修路任务写进日志", () => Debug.Log(Jobs.Report()));
@@ -91,6 +107,9 @@ namespace RoadRepair
     {
         public bool Enabled = true, UseVehicle = true, ChargeCost = true, Fallback = true, Pedestrian = true;
         public float DelayFrames = 600f, WorkFrames = 900f, MaxDistance = 2000f, MaxJobs = 8f, CostPct = 100f, FallbackFrames = 6000f;
+        // 0.2.0 铁路 + 直升机
+        public bool Rail = true, RailHeli = true;
+        public float HeliCruise = 60f, HeliHover = 12f, HeliSpeed = 30f, HeliMaxDistance = 6000f;
         public int SettingsVersion = 1;
         public static Settings I = new Settings();
         static string FilePath => Path.Combine(DataLocation.localApplicationData, "RoadRepair.xml");
@@ -119,12 +138,63 @@ namespace RoadRepair
                     new[] { typeof(ushort), typeof(Vehicle).MakeByRefType(), typeof(Vehicle.Frame).MakeByRefType(), typeof(ushort), typeof(Vehicle).MakeByRefType(), typeof(int) }, null);
                 if (m == null) throw new Exception("找不到 DisasterResponseVehicleAI.SimulationStep(6 参数)");
                 h.Patch(m, new HarmonyMethod(typeof(Patcher).GetMethod(nameof(HoldPrefix), BindingFlags.Static | BindingFlags.NonPublic)) { priority = Priority.First });
+                int n = 1;
+                // 0.2.0：救援直升机修铁路 —— DisasterResponseCopterAI 自己声明的 6 参数逐帧（_ALL.cs 434386 类内）
+                var mh = typeof(DisasterResponseCopterAI).GetMethod("SimulationStep", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null,
+                    new[] { typeof(ushort), typeof(Vehicle).MakeByRefType(), typeof(Vehicle.Frame).MakeByRefType(), typeof(ushort), typeof(Vehicle).MakeByRefType(), typeof(int) }, null);
+                if (mh != null) { h.Patch(mh, new HarmonyMethod(typeof(Patcher).GetMethod(nameof(HeliPrefix), BindingFlags.Static | BindingFlags.NonPublic)) { priority = Priority.First }); n++; HeliPatched = true; }
+                else Debug.LogWarning("[RoadRepair] 找不到 DisasterResponseCopterAI.SimulationStep(6 参数)，铁路改为超时直接修");
                 done = true;
-                Debug.Log("[RoadRepair] Patching result: Success，补丁 1 个");
+                Debug.Log($"[RoadRepair] Patching result: Success，补丁 {n} 个");
             }
             catch (Exception e) { Debug.LogError("[RoadRepair] Patching result: Failed：" + e); }
         }
-        public static void Remove() { if (done) { new Harmony(Id).UnpatchAll(Id); done = false; } }
+        public static void Remove() { if (done) { new Harmony(Id).UnpatchAll(Id); done = false; HeliPatched = false; } }
+        public static bool HeliPatched;
+
+        // 0.2.0 修铁路的救援直升机：整段接管飞行（升高 → 直飞 → 降到悬停高度 → 悬停），跳过原版逐帧
+        static int heliErr;
+        static bool HeliPrefix(ushort vehicleID, ref Vehicle vehicleData, ref Vehicle.Frame frameData)
+        {
+            HeliCtl c = Jobs.Heli(vehicleID); if (c == null) return true;
+            try
+            {
+                var s = Settings.I; var tm = Singleton<TerrainManager>.instance;
+                uint now = Singleton<SimulationManager>.instance.m_currentFrameIndex;
+                float dt = c.Last == 0 ? 16f / 60f : Mathf.Clamp((now - c.Last) / 60f, 1f / 60f, 1f); c.Last = now;
+                Vector3 p = frameData.m_position, t = c.Target;
+                Vector2 dh = new Vector2(t.x - p.x, t.z - p.z); float horiz = dh.magnitude;
+                float ground = Mathf.Max(tm.SampleRawHeightSmoothWithWater(p, false, 0f), tm.SampleRawHeightSmoothWithWater(t, false, 0f));
+                float hover = t.y + Mathf.Clamp(s.HeliHover, 2f, 100f);
+                float cruise = Mathf.Max(ground, t.y) + Mathf.Clamp(s.HeliCruise, 10f, 300f);
+                float wantY = horiz > 60f ? cruise : hover;
+                float spd = Mathf.Clamp(s.HeliSpeed, 2f, 120f), vsp = 8f;
+                // 还低于地面 + 15 米时先只爬升（出库别横着撞楼）
+                bool climbFirst = horiz > 60f && p.y < Mathf.Max(tm.SampleRawHeightSmoothWithWater(p, false, 0f), t.y) + 15f;
+                Vector3 step = Vector3.zero;
+                if (!climbFirst && horiz > 0.05f)
+                {
+                    float hs = Mathf.Min(horiz, spd * dt * Mathf.Clamp01(horiz / 40f + 0.25f));   // 快到时减速
+                    step.x = dh.x / horiz * hs; step.z = dh.y / horiz * hs;
+                }
+                step.y = Mathf.Clamp(wantY - p.y, -vsp * dt, vsp * dt);
+                Vector3 np = p + step;
+                if (new Vector2(step.x, step.z).sqrMagnitude > 0.0004f)
+                    frameData.m_rotation = Quaternion.RotateTowards(frameData.m_rotation, Quaternion.LookRotation(new Vector3(step.x, 0f, step.z)), 90f * dt);
+                frameData.m_velocity = step * (16f / Mathf.Max(1e-3f, dt * 60f));   // 每模拟步（16 帧）的位移，给渲染插值
+                frameData.m_position = np;
+                frameData.m_swayVelocity = new Vector3(0f, 10f, 0f); frameData.m_swayPosition = Vector3.zero;   // 旋翼保持转动
+                frameData.m_steerAngle = 0f; frameData.m_angleVelocity = 0f;
+                bool blink = ((now + vehicleID) & 0x10) != 0;
+                frameData.m_lightIntensity = new Vector4(5f, 5f, blink ? 5f : 0f, blink ? 0f : 5f);
+                frameData.m_underground = false; frameData.m_transition = false;
+                vehicleData.m_flags = (vehicleData.m_flags | Vehicle.Flags.Flying | Vehicle.Flags.Emergency2) & ~(Vehicle.Flags.Landing | Vehicle.Flags.TakingOff | Vehicle.Flags.Stopped);
+                vehicleData.m_blockCounter = 0;
+                c.Pos = np; c.Horiz = new Vector2(t.x - np.x, t.z - np.z).magnitude; c.Hovering = c.Horiz < 15f && Mathf.Abs(np.y - hover) < 3f;
+                return false;
+            }
+            catch (Exception e) { if (heliErr++ < 5) Debug.LogWarning("[RoadRepair] 直升机接管出错，交还原版: " + e.Message); return true; }
+        }
 
         // 施工中的车：原地停住（速度清零、跳过原版逐帧模拟），开警灯
         static bool HoldPrefix(ushort vehicleID, ref Vehicle vehicleData, ref Vehicle.Frame frameData)
@@ -151,18 +221,25 @@ namespace RoadRepair
     public class Job
     {
         public ushort Seg, Depot, Vehicle, TargetB; public uint Seen, DispatchedAt, WorkAt; public int State, Tries; // 0 等派车 1 在路上 2 施工中
+        public bool Rail, Heli;   // 0.2.0：铁路 / 这次派的是直升机
     }
+
+    // 0.2.0 被接管的救援直升机（模拟线程读写）
+    public class HeliCtl { public Vector3 Target, Pos; public uint Last; public float Horiz = 1e9f; public bool Hovering; }
 
     public static class Jobs
     {
         public static bool Loaded;
         static readonly Dictionary<ushort, Job> jobs = new Dictionary<ushort, Job>();
         static readonly HashSet<ushort> held = new HashSet<ushort>();
+        static readonly Dictionary<ushort, HeliCtl> helis = new Dictionary<ushort, HeliCtl>();
+        public static int RailRepaired, HeliDispatched;
+        public static HeliCtl Heli(ushort v) { lock (helis) { if (helis.Count == 0) return null; HeliCtl c; return helis.TryGetValue(v, out c) ? c : null; } }
         public static int Repaired, ByVehicle, ByFallback, Dispatched, Lost, NoMoney, Errors; public static long Spent;
         static Randomizer rnd = new Randomizer(20261220);
         static MethodInfo sp7;
 
-        public static void Reset() { lock (held) held.Clear(); lock (jobs) jobs.Clear(); Repaired = ByVehicle = ByFallback = Dispatched = Lost = NoMoney = 0; Spent = 0; }
+        public static void Reset() { lock (held) held.Clear(); lock (helis) helis.Clear(); lock (jobs) jobs.Clear(); Repaired = ByVehicle = ByFallback = Dispatched = Lost = NoMoney = RailRepaired = HeliDispatched = 0; Spent = 0; }
         public static bool IsHeld(ushort v) { lock (held) return held.Count > 0 && held.Contains(v); }
         public static void Error(Exception e) { if (Errors++ < 20) Debug.LogError("[RoadRepair] 出错：" + e); }
         static void Log(string s) { Debug.Log("[RoadRepair] " + s); }
@@ -173,6 +250,12 @@ namespace RoadRepair
             var ai = info.m_netAI;
             if (ai is RoadBaseAI) return true;
             return Settings.I.Pedestrian && (ai is PedestrianPathAI || ai is PedestrianBridgeAI || ai is PedestrianWayAI);
+        }
+        // 0.2.0：火车轨道（含单轨 MonorailTrackAI : TrainTrackBaseAI）、地铁轨道（只有地面/高架的会被灾难弄坏）
+        static bool IsRail(NetInfo info)
+        {
+            if (!Settings.I.Rail || info == null || info.m_netAI == null) return false;
+            return info.m_netAI is TrainTrackBaseAI || info.m_netAI is MetroTrackBaseAI;
         }
 
         public static void Tick()
@@ -196,32 +279,34 @@ namespace RoadRepair
                 {
                     case 0:
                         if (frame - j.Seen < (uint)s.DelayFrames) break;
-                        if (s.UseVehicle && busy < (int)s.MaxJobs && j.Tries < 3 && Dispatch(j, frame)) { busy++; break; }
+                        if ((j.Rail ? s.RailHeli && Patcher.HeliPatched : s.UseVehicle) && busy < (int)s.MaxJobs && j.Tries < 3 && Dispatch(j, frame)) { busy++; break; }
                         if (s.Fallback && (j.Tries >= 3 || frame - j.Seen >= (uint)s.FallbackFrames)) { if (Repair(j.Seg, j.Tries >= 3 ? "救援车到不了，直接修" : "附近没有可派的救援车，超时直接修")) { ByFallback++; Finish(j, false); } }
                         break;
                     case 1:
                         {
                             ushort v = j.Vehicle;
-                            bool alive = v != 0 && (vs[v].m_flags & (Vehicle.Flags.Created | Vehicle.Flags.Deleted)) == Vehicle.Flags.Created && vs[v].m_sourceBuilding == j.Depot && vs[v].Info != null && vs[v].Info.m_vehicleAI is DisasterResponseVehicleAI;
+                            bool alive = v != 0 && (vs[v].m_flags & (Vehicle.Flags.Created | Vehicle.Flags.Deleted)) == Vehicle.Flags.Created && vs[v].m_sourceBuilding == j.Depot && vs[v].Info != null
+                                && (j.Heli ? vs[v].Info.m_vehicleAI is DisasterResponseCopterAI : vs[v].Info.m_vehicleAI is DisasterResponseVehicleAI);
                             if (!alive)
                             {   // 0.1.1：原来每次都把计时清零、不计失败次数 → 每 16 帧派一辆新车，实测 1 局派了几百辆（12-20 日志）
-                                Lost++; j.Tries++; j.State = 0; j.Vehicle = 0;
+                                Lost++; j.Tries++; j.State = 0; lock (helis) helis.Remove(v); j.Vehicle = 0;
                                 if (j.Tries <= 3 || Lost % 20 == 1) Log($"派去修「{SegName(j.Seg)}」的车不见了（寻路失败或被收回），第 {j.Tries} 次");
                                 if (j.Tries >= 3 && s.Fallback) { if (Repair(j.Seg, "救援车 3 次都到不了，直接修")) { ByFallback++; Finish(j, false); } }
                                 break;
                             }
                             Vector3 p = vs[v].GetLastFramePosition();
-                            if (DistToSeg(j.Seg, p) < 60f)
+                            HeliCtl hc = j.Heli ? Heli(v) : null;
+                            if (j.Heli ? hc != null && hc.Hovering : DistToSeg(j.Seg, p) < 60f)
                             {
                                 j.State = 2; j.WorkAt = frame; lock (held) held.Add(v);
-                                Log($"救援车 #{v} 到达「{SegName(j.Seg)}」，开始抢修（{s.WorkFrames:0} 帧）");
+                                Log($"救援{(j.Heli ? "直升机" : "车")} #{v} 到达「{SegName(j.Seg)}」{(j.Heli ? "上空悬停" : "")}，开始抢修（{s.WorkFrames:0} 帧）");
                             }
                             else if (frame - j.DispatchedAt > 12000) { Log($"救援车 #{v} 去「{SegName(j.Seg)}」超时，放弃这辆车"); Release(j); j.State = 0; j.Vehicle = 0; j.Tries++; }
                             break;
                         }
                     case 2:
                         if (frame - j.WorkAt < (uint)s.WorkFrames) break;
-                        if (Repair(j.Seg, $"救援车 #{j.Vehicle} 抢修完成")) { ByVehicle++; Finish(j, true); }
+                        if (Repair(j.Seg, $"救援{(j.Heli ? "直升机" : "车")} #{j.Vehicle} 抢修完成")) { ByVehicle++; Finish(j, true); }
                         else { j.WorkAt = frame; }   // 钱不够：车继续等
                         break;
                 }
@@ -234,11 +319,12 @@ namespace RoadRepair
             for (ushort i = 1; i < segs.Length; i++)
             {
                 if ((segs[i].m_flags & (NetSegment.Flags.Created | NetSegment.Flags.Deleted | NetSegment.Flags.Collapsed)) != (NetSegment.Flags.Created | NetSegment.Flags.Collapsed)) continue;
-                if (!IsRoad(segs[i].Info)) continue;
-                lock (jobs) { if (jobs.ContainsKey(i)) continue; jobs[i] = new Job { Seg = i, Seen = frame }; }
+                bool rail = IsRail(segs[i].Info);
+                if (!rail && !IsRoad(segs[i].Info)) continue;
+                lock (jobs) { if (jobs.ContainsKey(i)) continue; jobs[i] = new Job { Seg = i, Seen = frame, Rail = rail }; }
                 added++;
             }
-            if (added > 0) Log($"发现 {added} 段被灾难损坏的路，排队等救援车（全城待修 {jobs.Count}）");
+            if (added > 0) Log($"发现 {added} 段被灾难损坏的路/铁路，排队等救援（全城待修 {jobs.Count}）");
         }
 
         static void Finish(Job j, bool sendHome)
@@ -249,7 +335,7 @@ namespace RoadRepair
 
         static void Release(Job j)
         {
-            ushort v = j.Vehicle; lock (held) held.Remove(v);
+            ushort v = j.Vehicle; lock (held) held.Remove(v); lock (helis) helis.Remove(v);
             if (v == 0) return;
             var vs = Singleton<VehicleManager>.instance.m_vehicles.m_buffer;
             if ((vs[v].m_flags & Vehicle.Flags.Created) == 0 || vs[v].Info == null) return;
@@ -260,6 +346,7 @@ namespace RoadRepair
         // ---- 派车 ----
         static bool Dispatch(Job j, uint frame)
         {
+            if (j.Rail) return DispatchHeli(j, frame);
             var s = Settings.I;
             var bm = Singleton<BuildingManager>.instance; var bs = bm.m_buildings.m_buffer; var vs = Singleton<VehicleManager>.instance.m_vehicles.m_buffer;
             Vector3 mid = Singleton<NetManager>.instance.m_segments.m_buffer[j.Seg].m_middlePosition;
@@ -279,6 +366,7 @@ namespace RoadRepair
             var binfo = bs[best].Info;
             var vinfo = Singleton<VehicleManager>.instance.GetRandomVehicleInfo(ref rnd, binfo.m_class.m_service, binfo.m_class.m_subService, binfo.m_class.m_level, VehicleInfo.VehicleType.Car);
             if (vinfo == null || !(vinfo.m_vehicleAI is DisasterResponseVehicleAI)) { Log($"「{bm.GetBuildingName(best, InstanceID.Empty)}」找不到可用的救援车型"); return false; }
+            j.Heli = false;
             ushort v;
             if (!Singleton<VehicleManager>.instance.CreateVehicle(out v, ref rnd, vinfo, bs[best].m_position, TransferManager.TransferReason.Collapsed, false, true)) return false;
             vinfo.m_vehicleAI.SetSource(v, ref vs[v], best);
@@ -299,6 +387,46 @@ namespace RoadRepair
             vs[v].m_flags |= Vehicle.Flags.Emergency2;
             j.State = 1; j.Depot = best; j.Vehicle = v; j.TargetB = tb; j.DispatchedAt = frame; Dispatched++;
             Log($"「{bm.GetBuildingName(best, InstanceID.Empty)}」派出救援车 #{v} 去修「{SegName(j.Seg)}」（{Mathf.Sqrt(bd):0} 米{(tb != 0 ? "，导航到旁边的楼 " + tb : "，直接导航到路段")}）");
+            return true;
+        }
+
+        // 0.2.0 铁路：从灾难救援单位 / 灾难直升机场派一架救援直升机
+        static bool DispatchHeli(Job j, uint frame)
+        {
+            var s = Settings.I;
+            var bm = Singleton<BuildingManager>.instance; var bs = bm.m_buildings.m_buffer; var vs = Singleton<VehicleManager>.instance.m_vehicles.m_buffer;
+            Vector3 mid = Singleton<NetManager>.instance.m_segments.m_buffer[j.Seg].m_middlePosition;
+            ushort best = 0; float bd = s.HeliMaxDistance * s.HeliMaxDistance;
+            for (ushort b = 1; b < bs.Length; b++)
+            {
+                if ((bs[b].m_flags & (Building.Flags.Created | Building.Flags.Completed | Building.Flags.Deleted | Building.Flags.Collapsed)) != (Building.Flags.Created | Building.Flags.Completed)) continue;
+                var info = bs[b].Info; if (info == null || info.m_class == null) continue;
+                int cap;
+                if (info.m_buildingAI is DisasterResponseBuildingAI) cap = ((DisasterResponseBuildingAI)info.m_buildingAI).m_helicopterCount;
+                else if (info.m_buildingAI is HelicopterDepotAI && info.m_class.m_service == ItemClass.Service.Disaster) cap = ((HelicopterDepotAI)info.m_buildingAI).m_helicopterCount;
+                else continue;
+                if (cap <= 0 || bs[b].m_productionRate == 0) continue;
+                float d = (bs[b].m_position - mid).sqrMagnitude; if (d >= bd) continue;
+                int own = 0; ushort ov = bs[b].m_ownVehicles; int g = 0;
+                while (ov != 0 && g++ < 16384) { if (vs[ov].Info != null && vs[ov].Info.m_vehicleType == VehicleInfo.VehicleType.Helicopter) own++; ov = vs[ov].m_nextOwnVehicle; }
+                if (own >= cap) continue;
+                best = b; bd = d;
+            }
+            if (best == 0) return false;
+            var binfo = bs[best].Info;
+            var vinfo = Singleton<VehicleManager>.instance.GetRandomVehicleInfo(ref rnd, binfo.m_class.m_service, binfo.m_class.m_subService, binfo.m_class.m_level, VehicleInfo.VehicleType.Helicopter);
+            if (vinfo == null || !(vinfo.m_vehicleAI is DisasterResponseCopterAI)) { Log($"「{bm.GetBuildingName(best, InstanceID.Empty)}」找不到可用的救援直升机型"); return false; }
+            ushort tb = NearestBuilding(mid, 400f, best);
+            if (tb == 0) tb = best;   // 轨道附近没有楼：先以本站为目标起飞，出库后由前缀接管飞过去
+            ushort v;
+            if (!Singleton<VehicleManager>.instance.CreateVehicle(out v, ref rnd, vinfo, bs[best].m_position, TransferManager.TransferReason.Collapsed2, false, true)) return false;
+            vinfo.m_vehicleAI.SetSource(v, ref vs[v], best);
+            lock (helis) helis[v] = new HeliCtl { Target = mid };   // 先登记：起飞后第一步就由前缀接管（跳过原版「目标楼没塌就回站」）
+            vinfo.m_vehicleAI.SetTarget(v, ref vs[v], tb);
+            if ((vs[v].m_flags & Vehicle.Flags.Created) == 0) { lock (helis) helis.Remove(v); Log($"派直升机去「{SegName(j.Seg)}」寻路失败"); j.Tries++; return false; }
+            vs[v].m_flags |= Vehicle.Flags.Emergency2;
+            j.State = 1; j.Depot = best; j.Vehicle = v; j.TargetB = tb; j.DispatchedAt = frame; j.Heli = true; Dispatched++; HeliDispatched++;
+            Log($"「{bm.GetBuildingName(best, InstanceID.Empty)}」派出救援直升机 #{v} 去修铁路「{SegName(j.Seg)}」（{Mathf.Sqrt(bd):0} 米）");
             return true;
         }
 
@@ -361,15 +489,15 @@ namespace RoadRepair
             nm.UpdateSegment(seg);
             nm.UpdateNode(segs[seg].m_startNode); nm.UpdateNode(segs[seg].m_endNode);
             nm.UpdateSegmentRenderer(seg, true); nm.UpdateSegmentColors(seg);
-            Repaired++;
+            Repaired++; if (info.m_netAI is TrainTrackBaseAI || info.m_netAI is MetroTrackBaseAI) RailRepaired++;
             Log($"{why}：「{SegName(seg)}」已修好{(cost > 0 ? $"，花费 {cost / 100f:0} 元" : "")}（累计修好 {Repaired}）");
             return true;
         }
 
         public static string Report()
         {
-            var sb = new System.Text.StringBuilder($"[RoadRepair] 累计修好 {Repaired}（派车 {ByVehicle} / 超时直接修 {ByFallback}），派车 {Dispatched}，车丢失 {Lost}，钱不够 {NoMoney} 次，花费 {Spent / 100f:0} 元；当前任务：");
-            lock (jobs) foreach (var j in jobs.Values) sb.Append($"\n   {SegName(j.Seg)}：{(j.State == 0 ? "等派车" : j.State == 1 ? "车在路上 #" + j.Vehicle : "施工中 #" + j.Vehicle)}，尝试 {j.Tries}");
+            var sb = new System.Text.StringBuilder($"[RoadRepair] 累计修好 {Repaired}（其中铁路 {RailRepaired}；派车 {ByVehicle} / 超时直接修 {ByFallback}），派车 {Dispatched}，车丢失 {Lost}，钱不够 {NoMoney} 次，花费 {Spent / 100f:0} 元，派直升机 {HeliDispatched}；当前任务：");
+            lock (jobs) foreach (var j in jobs.Values) sb.Append($"\n   {SegName(j.Seg)}：{(j.Rail ? "[铁路] " : "")}{(j.State == 0 ? "等派车" : j.State == 1 ? (j.Heli ? "直升机在路上 #" : "车在路上 #") + j.Vehicle : "施工中 #" + j.Vehicle)}，尝试 {j.Tries}");
             return sb.ToString();
         }
     }
@@ -377,7 +505,7 @@ namespace RoadRepair
     // 自动实验：KiroExperiment.txt 里写 collapse_roads=N，读档后 20 秒弄坏 N 段路（RoadBaseAI.CollapseSegment，和灾难一样），看能不能自动修好
     public static class Exp
     {
-        static int toCollapse; static float at; static bool armed;
+        static int toCollapse, toCollapseRail; static float at; static bool armed;
         public static void Start()
         {
             armed = false;
@@ -388,15 +516,17 @@ namespace RoadRepair
                 var lines = File.ReadAllLines(f); long exp = 0;
                 foreach (var ln in lines) if (ln.StartsWith("expires=")) long.TryParse(ln.Substring(8).Trim(), out exp);
                 if (DateTime.UtcNow.Ticks > exp) return;   // 0.1.1：只认实验脚本刚写的文件（带过期时间），不读 .done
+                toCollapse = toCollapseRail = 0;
                 foreach (var ln in lines) if (ln.StartsWith("collapse_roads=")) int.TryParse(ln.Substring(15).Trim(), out toCollapse);
-                if (toCollapse > 0) { armed = true; at = Time.realtimeSinceStartup + 20f; Debug.Log($"[RoadRepair] 实验：20 秒后弄坏 {toCollapse} 段路"); }
+                foreach (var ln in lines) if (ln.StartsWith("collapse_rails=")) int.TryParse(ln.Substring(15).Trim(), out toCollapseRail);   // 0.2.0
+                if (toCollapse > 0 || toCollapseRail > 0) { armed = true; at = Time.realtimeSinceStartup + 20f; Debug.Log($"[RoadRepair] 实验：20 秒后弄坏 {toCollapse} 段路"); }
             }
             catch { }
         }
         public static void Update()
         {
             if (!armed || Time.realtimeSinceStartup < at) return;
-            armed = false; int n = toCollapse;
+            armed = false; int n = toCollapse, nr = toCollapseRail;
             Singleton<SimulationManager>.instance.AddAction(() =>
             {
                 var nm = Singleton<NetManager>.instance; var segs = nm.m_segments.m_buffer; var r = new Randomizer(7); int done = 0, guard = 0;
@@ -406,6 +536,13 @@ namespace RoadRepair
                     if ((segs[i].m_flags & (NetSegment.Flags.Created | NetSegment.Flags.Deleted | NetSegment.Flags.Collapsed | NetSegment.Flags.Untouchable)) != NetSegment.Flags.Created) continue;
                     var info = segs[i].Info; if (info == null || !(info.m_netAI is RoadBaseAI)) continue;
                     if (info.m_netAI.CollapseSegment(i, ref segs[i], null, false)) { done++; Debug.Log($"[RoadRepair] 实验：弄坏了「{Jobs.SegName(i)}」#{i}"); }
+                }
+                done = 0;
+                for (ushort i = 1; i < segs.Length && done < nr; i++)
+                {
+                    if ((segs[i].m_flags & (NetSegment.Flags.Created | NetSegment.Flags.Deleted | NetSegment.Flags.Collapsed | NetSegment.Flags.Untouchable)) != NetSegment.Flags.Created) continue;
+                    var info = segs[i].Info; if (info == null || !(info.m_netAI is TrainTrackBaseAI)) continue;
+                    if (info.m_netAI.CollapseSegment(i, ref segs[i], null, false)) { done++; Debug.Log($"[RoadRepair] 实验：弄坏了铁路「{Jobs.SegName(i)}」#{i}"); }
                 }
             });
         }
