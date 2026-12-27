@@ -69,7 +69,7 @@ namespace RoadRepair
 
     public class Mod : IUserMod
     {
-        public string Name => "Road Repair 灾后自动修路 0.3.0";
+        public string Name => "Road Repair 灾后自动修路 0.3.1";
         public string Description => "灾难弄坏的路，由灾难救援单位派车去修：车开到现场停一会儿，修好后扣修路费、回站。弄坏的铁路派救援直升机飞过去悬停抢修。卡在停机坪上空不落地的救援直升机会自动回收，让基地补新机。";
         static Settings s => Settings.I;
 
@@ -306,17 +306,40 @@ namespace RoadRepair
                 if (frame - st.Frame < limit) continue;
                 string what = heli ? "救援直升机" : car ? "救援车" : "服务直升机";
                 string where = tb != 0 ? $"目标楼 {tb}" : (fl & Vehicle.Flags.GoingBack) != 0 ? "回程中" : (fl & Vehicle.Flags.WaitingTarget) != 0 ? "等任务" : "无目标";
+                // 0.3.1：动手之前先把现场写清楚，下次再出现就能从日志判断卡在原版哪一支
+                //   （旋翼只在「不在起飞/降落/飞行」那支里每步 −0.5，要降到 0.1 以下才退场；Landing 在 targetPos.w != 0 时永远清不掉；
+                //     离目标点超过 1 米又会立刻重置 TakingOff —— 这三条正是「上下晃不落地」的成因）
+                string diag;
+                try
+                {
+                    var fr = vs[v].GetLastFrameData();
+                    ushort src = vs[v].m_sourceBuilding;
+                    float dSrc = src != 0 ? Vector3.Distance(pos, bs[src].m_position) : -1f;
+                    diag = $"旋翼 {fr.m_swayVelocity.y:0.##}，标志 0x{(uint)vs[v].m_flags:X}（"
+                         + ((vs[v].m_flags & Vehicle.Flags.TakingOff) != 0 ? "起飞 " : "")
+                         + ((vs[v].m_flags & Vehicle.Flags.Flying) != 0 ? "飞行 " : "")
+                         + ((vs[v].m_flags & Vehicle.Flags.Landing) != 0 ? "降落 " : "")
+                         + ((vs[v].m_flags & Vehicle.Flags.Stopped) != 0 ? "停住 " : "")
+                         + ((vs[v].m_flags & Vehicle.Flags.WaitingTarget) != 0 ? "等任务 " : "")
+                         + ((vs[v].m_flags & Vehicle.Flags.GoingBack) != 0 ? "回程 " : "")
+                         + ((vs[v].m_flags & Vehicle.Flags.Emergency2) != 0 ? "响应 " : "")
+                         + $"），等待计数 {vs[v].m_waitCounter}，堵塞计数 {vs[v].m_blockCounter}，"
+                         + $"目标点高度 w=[{vs[v].m_targetPos0.w:0.#},{vs[v].m_targetPos1.w:0.#},{vs[v].m_targetPos2.w:0.#},{vs[v].m_targetPos3.w:0.#}]，"
+                         + $"离基地 {(dSrc < 0f ? "无基地" : dSrc.ToString("0") + " 米")}"
+                         + (tb != 0 ? $"，目标楼救援进度 {prog}/255、楼标志 0x{(uint)bs[tb].m_flags:X}" : "");
+                }
+                catch { diag = "现场信息读取失败"; }
                 if (!st.Acted && tb != 0)
                 {
                     uint stuckFor = (frame - st.Frame) / 60;
                     ai.SetTarget(v, ref vs[v], 0);
                     st.Acted = true; st.Frame = frame; st.Pos = pos; Cleared++;
-                    Debug.Log($"[RoadRepair] {what} #{v} 在 {where} 卡了约 {stuckFor} 秒没进展（门槛 {s.StuckSeconds:0} 秒），先解除它的目标，交还原版自己回基地或重新派单");
+                    Debug.Log($"[RoadRepair] {what} #{v} 在 {where} 卡了约 {stuckFor} 秒没进展（门槛 {s.StuckSeconds:0} 秒），先解除它的目标，交还原版自己回基地或重新派单。现场：" + diag);
                 }
                 else
                 {
                     seen.Remove(v); Released++;
-                    Debug.Log($"[RoadRepair] {what} #{v}（{where}）卡住超过 {s.StuckSeconds:0} 秒、位置和进度都没变 → 回收，基地会按配额补一辆新的");
+                    Debug.Log($"[RoadRepair] {what} #{v}（{where}）卡住超过 {s.StuckSeconds:0} 秒、位置和进度都没变 → 回收，基地会按配额补一辆新的。现场：" + diag);
                     vm.ReleaseVehicle(v);
                 }
             }

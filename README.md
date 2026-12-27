@@ -7,7 +7,7 @@
 
 ## English
 
-**Road Repair 0.3.0** — Roads destroyed by disasters are repaired automatically: the nearest disaster response unit sends a vehicle, it stops on site, works for a while, the vanilla road cost is charged, and it returns.
+**Road Repair 0.3.1** — Roads destroyed by disasters are repaired automatically: the nearest disaster response unit sends a vehicle, it stops on site, works for a while, the vanilla road cost is charged, and it returns.
 
 ### 1. Features
 
@@ -38,7 +38,7 @@ Report issues with the game's `output_log.txt`; the mod logs with its own prefix
 
 ## 中文
 
-**灾后自动修路 0.3.0**：灾难弄坏的路自动修：最近的灾难救援单位派车过去，车到现场停下施工一段时间，按原版铺路价扣钱，然后回站。
+**灾后自动修路 0.3.1**：灾难弄坏的路自动修：最近的灾难救援单位派车过去，车到现场停下施工一段时间，按原版铺路价扣钱，然后回站。
 
 ### 一、功能
 
