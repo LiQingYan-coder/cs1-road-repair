@@ -1,4 +1,4 @@
-﻿// Road Repair 灾后自动修路 —— 城市天际线1 mod（为本机 1.21.2-f5 写，2026-12-20）
+// Road Repair 灾后自动修路 —— 城市天际线1 mod（为本机 1.21.2-f5 写，2026-12-20）
 //
 // 用户要求（2026-12-20 11:2x）：灾难把路弄坏后不想一条条手动点，让灾难救援单位的车自动去修；
 // 修的时候「停一会，和救人一样」；照原版扣修路的钱。
@@ -69,8 +69,8 @@ namespace RoadRepair
 
     public class Mod : IUserMod
     {
-        public string Name => "Road Repair 灾后自动修路 0.2.0";
-        public string Description => "灾难弄坏的路，由灾难救援单位派车去修：车开到现场停一会儿，修好后扣修路费、回站。弄坏的铁路派救援直升机飞过去悬停抢修。";
+        public string Name => "Road Repair 灾后自动修路 0.3.0";
+        public string Description => "灾难弄坏的路，由灾难救援单位派车去修：车开到现场停一会儿，修好后扣修路费、回站。弄坏的铁路派救援直升机飞过去悬停抢修。卡在停机坪上空不落地的救援直升机会自动回收，让基地补新机。";
         static Settings s => Settings.I;
 
         public void OnEnabled() { Settings.Load(); HarmonyHelper.DoOnHarmonyReady(Patcher.Apply); }
@@ -97,9 +97,15 @@ namespace RoadRepair
             UIx.Slider(r, "抢修时悬停高度 米（默认 12：轨道上方）", 4f, 60f, 1f, s.HeliHover, v => { s.HeliHover = v; Settings.Save(); });
             UIx.Slider(r, "直升机飞行速度 米/秒（默认 30 ≈ 108 km/h；常速下）", 5f, 80f, 1f, s.HeliSpeed, v => { s.HeliSpeed = v; Settings.Save(); });
             UIx.Slider(r, "直升机最远派出距离 米（默认 6000）", 500f, 15000f, 250f, s.HeliMaxDistance, v => { s.HeliMaxDistance = v; Settings.Save(); });
+            var k = helper.AddGroup("卡住的救援直升机 / 救援车（0.3.0：原版直升机要「停住 + 不在起降飞行 + 旋翼停转」才会退场，落不下去就会一直悬在停机坪上空占着编制）");
+            UIx.Check(k, "自动处理卡住的灾难救援直升机（默认开：先解除它的目标，还不动就回收，基地会按配额补一架新的——等于替你手动删车）", s.StuckFix, b => { s.StuckFix = b; Settings.Save(); });
+            UIx.Slider(k, "卡住判定 秒（默认 60：水平位置、任务状态、目标楼、救援进度四样这么久一点没变才算卡住；按常速模拟秒算，上下晃不算在干活）", 10f, 600f, 5f, s.StuckSeconds, v => { s.StuckSeconds = v; Settings.Save(); });
+            UIx.Slider(k, "算「动了」的水平位移 米（默认 8：只看水平，垂直上下晃不算）", 1f, 50f, 1f, s.StuckMoveM, v => { s.StuckMoveM = v; Settings.Save(); });
+            UIx.Check(k, "也管地面的灾难救援车（默认关：它们堵在路上通常是正常的，原版自己会收）", s.StuckCars, b => { s.StuckCars = b; Settings.Save(); });
+            UIx.Check(k, "也管其他服务直升机：救护 / 消防 / 警用（默认关：它们同样有「旋翼不停就不退场」的机制，发现同样毛病再打开）", s.StuckOtherCopters, b => { s.StuckOtherCopters = b; Settings.Save(); });
             var o = helper.AddGroup("其他");
             o.AddButton("恢复默认数值", () => { Settings.I = new Settings(); Settings.Save(); Debug.Log("[RoadRepair] 已恢复默认值，重开设置页可看到新数值"); });
-            o.AddButton("把当前修路任务写进日志", () => Debug.Log(Jobs.Report()));
+            o.AddButton("把当前修路任务写进日志", () => Debug.Log(Jobs.Report() + "；" + Stuck.Report()));
         }
     }
 
@@ -110,6 +116,9 @@ namespace RoadRepair
         // 0.2.0 铁路 + 直升机
         public bool Rail = true, RailHeli = true;
         public float HeliCruise = 60f, HeliHover = 12f, HeliSpeed = 30f, HeliMaxDistance = 6000f;
+        // 0.3.0 卡住的救援直升机/救援车（用户 2026-12-27：活干完回到自己停机坪上空，三架在那上下晃不落地；「它没有在 working，你就不应该让它继续 working」）
+        public bool StuckFix = true, StuckCars = false, StuckOtherCopters = false;
+        public float StuckSeconds = 60f, StuckMoveM = 8f;
         public int SettingsVersion = 1;
         public static Settings I = new Settings();
         static string FilePath => Path.Combine(DataLocation.localApplicationData, "RoadRepair.xml");
@@ -208,14 +217,111 @@ namespace RoadRepair
 
     public class Loading : LoadingExtensionBase
     {
-        public override void OnLevelLoaded(LoadMode mode) { Jobs.Reset(); Jobs.Loaded = true; Exp.Start(); }
-        public override void OnLevelUnloading() { Jobs.Loaded = false; Jobs.Reset(); }
+        public override void OnLevelLoaded(LoadMode mode) { Jobs.Reset(); Stuck.Reset(); Jobs.Loaded = true; Exp.Start(); }
+        public override void OnLevelUnloading() { Jobs.Loaded = false; Jobs.Reset(); Stuck.Reset(); }
     }
 
     public class Threading : ThreadingExtensionBase
     {
-        public override void OnAfterSimulationFrame() { try { Jobs.Tick(); } catch (Exception e) { Jobs.Error(e); } }
+        public override void OnAfterSimulationFrame() { try { Jobs.Tick(); } catch (Exception e) { Jobs.Error(e); } try { Stuck.Tick(); } catch (Exception e) { Stuck.Error(e); } }
         public override void OnUpdate(float realTimeDelta, float simulationTimeDelta) { try { Exp.Update(); } catch (Exception e) { Debug.LogWarning("[RoadRepair] 实验: " + e.Message); } }
+    }
+
+    // ===== 0.3.0 卡住的灾难救援直升机 / 救援车：没在干活就别占着编制 =====
+    // 用户 2026-12-27：「那个直升机是已经干完活了，正在回程，已经回到自己老家了，在自己老家的停机坪上面，三个飞机在那上下晃，活已经干完了」
+    //                 「本质上，那个东西应该已经不可用了；它没有在 working，你就不应该让它继续 working」
+    // 机制（反编译核过 `_ALL.cs`）：直升机要**同时**满足「水平停住 + 不在起飞/飞行/降落 + 旋翼转速 m_swayVelocity.y < 0.1」
+    //   才会走 ArriveAtDestination 退场（HelicopterAI 6 参数逐帧 440230 起那段 else if），灾难救援机退场后由基地按配额补新机；
+    //   任一条件长期不满足（落不下去、旋翼不停、或反复起降）就会一直悬在停机坪上空 —— 玩家只能手动删车（用户就是这么解决的）。
+    // 看门狗做的事：每 64 帧扫一遍这些车，盯「水平位置 + 任务标志位 + 目标楼 + 目标楼的救援进度」四样。
+    //   注意**不看**起飞/降落/飞行这几个标志和垂直位置——上下晃本身就是症状，看了反而每次都把计时清零。
+    //   超过「判定秒数」四样都没变 → 第一步解除目标（SetTarget 0：让原版自己回基地或重新派单），再卡住 → 直接回收（ReleaseVehicle，和玩家手动删车等效）。
+    public static class Stuck
+    {
+        const Vehicle.Flags Mission = Vehicle.Flags.Emergency1 | Vehicle.Flags.Emergency2 | Vehicle.Flags.GoingBack | Vehicle.Flags.WaitingTarget;
+        class St { public uint Frame; public Vector3 Pos; public Vehicle.Flags Flags; public ushort Target; public byte Prog; public bool Acted; }
+        static readonly Dictionary<ushort, St> seen = new Dictionary<ushort, St>();
+        public static int Watched, Cleared, Released, Errors;
+        static int errLogged;
+        public static void Reset() { seen.Clear(); Watched = Cleared = Released = Errors = 0; errLogged = 0; }
+        public static void Error(Exception e) { Errors++; if (errLogged++ < 5) Debug.LogWarning("[RoadRepair] 卡住看门狗出错: " + e); }
+        public static string Report() => $"卡住看门狗：在盯 {Watched} 辆，解除目标 {Cleared} 次，回收 {Released} 辆，异常 {Errors}";
+
+        // 玩家正在开/接管的那辆车（驾驶任务 DriveMission 的 Takeover.FrozenId），反射读，没装就是 0
+        static bool triedBridge; static FieldInfo frozenField;
+        static ushort PlayerVehicle()
+        {
+            if (!triedBridge)
+            {
+                triedBridge = true;
+                try
+                {
+                    foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
+                    {
+                        Type t = null; try { t = a.GetType("DriveMission.Takeover", false); } catch { }
+                        if (t == null) continue;
+                        var f = t.GetField("FrozenId", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                        if (f != null && f.FieldType == typeof(ushort)) { frozenField = f; break; }
+                    }
+                }
+                catch { }
+            }
+            try { return frozenField != null ? (ushort)frozenField.GetValue(null) : (ushort)0; } catch { return 0; }
+        }
+
+        public static void Tick()
+        {
+            var s = Settings.I;
+            if (!Jobs.Loaded || !s.StuckFix) { if (seen.Count > 0) seen.Clear(); return; }
+            uint frame = Singleton<SimulationManager>.instance.m_currentFrameIndex;
+            if ((frame & 63) != 0) return;
+            uint limit = (uint)Mathf.Max(600f, s.StuckSeconds * 60f);          // 判定秒数按 1 倍速的模拟帧算（60 帧/秒），下限 10 秒
+            float moveSq = Mathf.Max(1f, s.StuckMoveM) * Mathf.Max(1f, s.StuckMoveM);
+            var vm = Singleton<VehicleManager>.instance; var vs = vm.m_vehicles.m_buffer;
+            var bs = Singleton<BuildingManager>.instance.m_buildings.m_buffer;
+            ushort player = PlayerVehicle();
+            int n = 0;
+            for (int i = 1; i < vm.m_vehicles.m_size; i++)
+            {
+                ushort v = (ushort)i;
+                if ((vs[v].m_flags & (Vehicle.Flags.Created | Vehicle.Flags.Deleted)) != Vehicle.Flags.Created) { if (seen.Count > 0) seen.Remove(v); continue; }
+                var info = vs[v].Info; if (info == null || info.m_vehicleAI == null) continue;
+                var ai = info.m_vehicleAI;
+                bool heli = ai is DisasterResponseCopterAI;
+                bool car = ai is DisasterResponseVehicleAI;
+                bool other = s.StuckOtherCopters && !heli && info.m_vehicleType == VehicleInfo.VehicleType.Helicopter
+                             && (ai is AmbulanceCopterAI || ai is FireCopterAI || ai is PoliceCopterAI);
+                if (!(heli || other || (car && s.StuckCars))) continue;
+                if (v == player || Jobs.Heli(v) != null || Jobs.IsHeld(v)) { seen.Remove(v); continue; }   // 玩家在开的、本模组自己在控的不算
+                n++;
+                Vector3 pos = vs[v].GetLastFramePosition();
+                var fl = vs[v].m_flags & Mission;
+                ushort tb = vs[v].m_targetBuilding;
+                byte prog = tb != 0 ? bs[tb].m_levelUpProgress : (byte)0;
+                St st;
+                if (!seen.TryGetValue(v, out st)) { seen[v] = new St { Frame = frame, Pos = pos, Flags = fl, Target = tb, Prog = prog }; continue; }
+                bool moved = (new Vector2(pos.x - st.Pos.x, pos.z - st.Pos.z)).sqrMagnitude > moveSq;   // 只看水平位移：上下晃不算「在干活」
+                if (moved || fl != st.Flags || tb != st.Target || prog != st.Prog)
+                { st.Frame = frame; st.Pos = pos; st.Flags = fl; st.Target = tb; st.Prog = prog; st.Acted = false; continue; }
+                if (frame - st.Frame < limit) continue;
+                string what = heli ? "救援直升机" : car ? "救援车" : "服务直升机";
+                string where = tb != 0 ? $"目标楼 {tb}" : (fl & Vehicle.Flags.GoingBack) != 0 ? "回程中" : (fl & Vehicle.Flags.WaitingTarget) != 0 ? "等任务" : "无目标";
+                if (!st.Acted && tb != 0)
+                {
+                    uint stuckFor = (frame - st.Frame) / 60;
+                    ai.SetTarget(v, ref vs[v], 0);
+                    st.Acted = true; st.Frame = frame; st.Pos = pos; Cleared++;
+                    Debug.Log($"[RoadRepair] {what} #{v} 在 {where} 卡了约 {stuckFor} 秒没进展（门槛 {s.StuckSeconds:0} 秒），先解除它的目标，交还原版自己回基地或重新派单");
+                }
+                else
+                {
+                    seen.Remove(v); Released++;
+                    Debug.Log($"[RoadRepair] {what} #{v}（{where}）卡住超过 {s.StuckSeconds:0} 秒、位置和进度都没变 → 回收，基地会按配额补一辆新的");
+                    vm.ReleaseVehicle(v);
+                }
+            }
+            Watched = n;
+        }
     }
 
     public class Job

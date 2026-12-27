@@ -7,7 +7,7 @@
 
 ## English
 
-**Road Repair 0.2.0** — Roads destroyed by disasters are repaired automatically: the nearest disaster response unit sends a vehicle, it stops on site, works for a while, the vanilla road cost is charged, and it returns.
+**Road Repair 0.3.0** — Roads destroyed by disasters are repaired automatically: the nearest disaster response unit sends a vehicle, it stops on site, works for a while, the vanilla road cost is charged, and it returns.
 
 ### 1. Features
 
@@ -15,6 +15,7 @@
 - Vehicle holds on site with lights; work time, range, max jobs, cost % configurable.
 - Railways (train, monorail, surface/elevated metro tracks): a disaster response helicopter flies over, hovers above the track while repairing, then returns (0.2.0).
 - Fallback: no unit or 3 failed dispatches → repaired directly.
+- Stuck-vehicle watchdog (0.3.0): a vanilla disaster response helicopter only despawns when it has stopped, is not taking off / flying / landing and its rotor has spun down (m_swayVelocity.y < 0.1), so one that cannot settle keeps hovering over its own helipad forever and holds a slot in the unit. Every 64 frames the mod watches horizontal position, mission flags, target building and the target's rescue progress; if none of them change for the configured time it first clears the target and then releases the vehicle, so the unit dispatches a fresh one. Ground rescue vehicles and other service helicopters are optional.
 
 ### 2. Install
 
@@ -37,7 +38,7 @@ Report issues with the game's `output_log.txt`; the mod logs with its own prefix
 
 ## 中文
 
-**灾后自动修路 0.2.0**：灾难弄坏的路自动修：最近的灾难救援单位派车过去，车到现场停下施工一段时间，按原版铺路价扣钱，然后回站。
+**灾后自动修路 0.3.0**：灾难弄坏的路自动修：最近的灾难救援单位派车过去，车到现场停下施工一段时间，按原版铺路价扣钱，然后回站。
 
 ### 一、功能
 
@@ -45,6 +46,7 @@ Report issues with the game's `output_log.txt`; the mod logs with its own prefix
 - 车到现场停车开灯；施工时长、派车距离、同时几辆、扣钱比例都能设。
 - 铁路（火车轨道、单轨、地面/高架地铁）：派灾难救援直升机飞过去，在轨道上方悬停抢修，修好后回站（0.2.0）。
 - 兜底：附近没有救援单位或派车失败 3 次，直接修好。
+- 卡住的救援直升机自动回收（0.3.0）：原版直升机要「停住 + 不在起飞/飞行/降落 + 旋翼转速 m_swayVelocity.y 降到 0.1 以下」才会退场，落不下去就会一直悬在自己停机坪上空、还占着基地的编制。看门狗每 64 帧盯「水平位置 + 任务标志 + 目标楼 + 目标楼救援进度」，到设定秒数四样都没变就先解除目标、再回收，基地按配额补新机；地面救援车和其他服务直升机可选开。
 
 ### 二、安装
 
